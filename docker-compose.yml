@@ -1,0 +1,20 @@
+services:
+  onekeygs:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./projects:/app/projects
+      - ./onekeygs.db:/app/onekeygs.db
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    environment:
+      - ONEKEYGS_HOST=0.0.0.0
+      - ONEKEYGS_PORT=8000
+      - ONEKEYGS_CLEANUP_INTERMEDIATE=true
+    restart: unless-stopped

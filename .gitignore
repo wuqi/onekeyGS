@@ -1,0 +1,15 @@
+projects/
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+*.pyc
+.env
+.venv/
+venv/
+node_modules/
+*.egg-info/
+dist/
+build/
+.DS_Store
+Thumbs.db
