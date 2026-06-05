@@ -1,0 +1,9 @@
+<!DOCTYPE html>
+<html><body>
+<script>
+fetch('/api/gallery/manual_test/sog/meta.json')
+  .then(r => r.text())
+  .then(t => document.body.innerHTML = '<pre>' + t.substring(0, 200) + '</pre>')
+  .catch(e => document.body.innerHTML = 'Error: ' + e.message);
+</script>
+</body></html>

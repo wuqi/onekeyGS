@@ -13,6 +13,14 @@ const STAGE_LABELS = {
   failed: "失败",
 };
 
+const INPUT_TYPE_LABELS = {
+  video: "视频",
+  images: "图片",
+  sog: "SOG模型",
+  ply: "PLY点云",
+  colmap: "COLMAP",
+};
+
 const STAGE_ORDER = [
   "extracting_frames", "feature_extraction", "matching", "mapping", "undistorting", "training", "compressing"
 ];
@@ -31,6 +39,7 @@ function switchView(name) {
 
   if (name === "tasks") loadTasks();
   if (name === "gallery") loadGallery();
+  if (name === "settings") loadSettings();
 }
 
 function initRouter() {
@@ -105,10 +114,11 @@ function renderTaskCard(t, runningTask, queuedTasks) {
   // Stage progress indicators
   let stageSteps = "";
   if (isActive || isComplete) {
+    const stages = getStagesForType(t.input_type);
     stageSteps = `<div style="display:flex;gap:4px;margin:8px 0">
-      ${STAGE_ORDER.map(s => {
-        const idx = STAGE_ORDER.indexOf(s);
-        const curIdx = STAGE_ORDER.indexOf(t.stage || "");
+      ${stages.map(s => {
+        const idx = stages.indexOf(s);
+        const curIdx = stages.indexOf(t.stage || "");
         let cls = "background:var(--bg-hover)";
         if (isComplete || idx < curIdx) cls = "background:var(--success)";
         else if (idx === curIdx) cls = "background:var(--accent);box-shadow:0 0 8px var(--accent-glow)";
@@ -136,16 +146,28 @@ function renderTaskCard(t, runningTask, queuedTasks) {
       <button class="btn-danger" onclick="deleteTask('${t.id}')">删除</button>
     `;
   } else if (isFailed) {
-    actions = `<button class="btn-danger" onclick="deleteTask('${t.id}')">删除</button>`;
+    actions = `
+      <button class="btn-view" onclick="retryTask('${t.id}')">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;margin-right:4px"><path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+        重试
+      </button>
+      <button class="btn-danger" onclick="deleteTask('${t.id}')">删除</button>
+    `;
+  } else if (isActive || isQueued) {
+    actions = `<button class="btn-cancel" onclick="cancelTask('${t.id}')">取消</button>`;
   }
 
-  const errorLine = isFailed ? `<div style="margin-top:8px;padding:8px 12px;background:var(--error-bg);border-radius:var(--radius-sm);font-size:12px;color:var(--error);font-family:monospace;word-break:break-all">${escapeHtml((t.error_message || "").split("\n").pop())}</div>` : "";
+  const errorLine = isFailed ? `<div style="margin-top:8px;padding:8px 12px;background:var(--error-bg);border-radius:var(--radius-sm);font-size:12px;color:var(--error);font-family:monospace;word-break:break-all;max-height:200px;overflow-y:auto;white-space:pre-wrap">${escapeHtml(t.error_message || "")}</div>` : "";
+
+  const inputBadge = t.input_type && INPUT_TYPE_LABELS[t.input_type]
+    ? `<span class="task-badge badge-input">${INPUT_TYPE_LABELS[t.input_type]}</span>` : "";
 
   return `
     <div class="task-card" id="task-${t.id}">
       <div class="task-header">
         <span class="task-name">${escapeHtml(t.name)}</span>
         <div style="display:flex;align-items:center;gap:8px">
+          ${inputBadge}
           ${queueInfo}
           <span class="task-badge badge-${t.status}">${stageLabel}</span>
         </div>
@@ -167,6 +189,12 @@ function renderTaskCard(t, runningTask, queuedTasks) {
 
 function isTaskActive(status) {
   return !["completed", "failed", "queued"].includes(status);
+}
+
+function getStagesForType(inputType) {
+  if (inputType === "ply") return ["compressing"];
+  if (inputType === "colmap") return ["training", "compressing"];
+  return STAGE_ORDER; // video or images: full pipeline
 }
 
 function connectSSE(taskId) {
@@ -230,6 +258,29 @@ async function deleteTask(taskId) {
   }
 }
 
+async function cancelTask(taskId) {
+  if (!confirm("确定取消此任务？")) return;
+  try {
+    await fetch(`/api/tasks/${taskId}/cancel`, { method: "POST" });
+    if (sseConnections[taskId]) {
+      sseConnections[taskId].close();
+      delete sseConnections[taskId];
+    }
+    loadTasks();
+  } catch (e) {
+    alert("取消失败");
+  }
+}
+
+async function retryTask(taskId) {
+  try {
+    await fetch(`/api/tasks/${taskId}/retry`, { method: "POST" });
+    loadTasks();
+  } catch (e) {
+    alert("重试失败");
+  }
+}
+
 function escapeHtml(text) {
   const div = document.createElement("div");
   div.textContent = text || "";
@@ -263,3 +314,47 @@ document.addEventListener("keydown", e => {
 
 // Init
 document.addEventListener("DOMContentLoaded", initRouter);
+
+// Settings
+async function loadSettings() {
+  try {
+    const res = await fetch("/api/settings");
+    const s = await res.json();
+    document.getElementById("cfg-fps").value = s.frame_fps;
+    document.getElementById("cfg-gpu").value = s.gpu_index;
+    document.getElementById("cfg-steps").value = s.gsplat_max_steps;
+    document.getElementById("cfg-blur").checked = s.blur_filter;
+    document.getElementById("cfg-blur-pct").value = s.blur_remove_pct;
+    document.getElementById("cfg-blur-pct-label").textContent = s.blur_remove_pct + "%";
+    document.getElementById("cfg-outlier").checked = s.outlier_removal;
+    document.getElementById("cfg-outlier-sigma").value = s.outlier_sigma;
+  } catch (e) {}
+}
+
+document.getElementById("cfg-blur-pct")?.addEventListener("input", e => {
+  document.getElementById("cfg-blur-pct-label").textContent = e.target.value + "%";
+});
+
+async function saveSettings() {
+  const body = {
+    frame_fps: parseInt(document.getElementById("cfg-fps").value),
+    gpu_index: parseInt(document.getElementById("cfg-gpu").value),
+    gsplat_max_steps: parseInt(document.getElementById("cfg-steps").value),
+    blur_filter: document.getElementById("cfg-blur").checked,
+    blur_remove_pct: parseInt(document.getElementById("cfg-blur-pct").value),
+    outlier_removal: document.getElementById("cfg-outlier").checked,
+    outlier_sigma: parseFloat(document.getElementById("cfg-outlier-sigma").value),
+  };
+  try {
+    await fetch("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const msg = document.getElementById("settings-msg");
+    msg.style.display = "inline";
+    setTimeout(() => msg.style.display = "none", 3000);
+  } catch (e) {
+    alert("保存失败");
+  }
+}

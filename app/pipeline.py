@@ -34,6 +34,8 @@ class PipelineRunner:
         project_dir: Path,
         config: Settings,
         on_progress: Optional[ProgressCallback] = None,
+        input_type: str = "",
+        is_cancelled: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.task_id = task_id
         self.project_dir = project_dir
@@ -43,25 +45,48 @@ class PipelineRunner:
         self.frames_dir = project_dir / "frames"
         self.colmap_dir = project_dir / "colmap"
         self.output_dir = project_dir / "output"
-        self.input_type: str = ""
+        self.input_type: str = input_type
+        self.is_cancelled = is_cancelled or (lambda: False)
 
     def _emit(self, stage: str, progress: float, detail: Optional[dict] = None) -> None:
         if self.on_progress:
             self.on_progress(stage, progress, detail)
 
+    def _log(self, msg: str) -> None:
+        print(f"[{self.task_id[:8]}] {msg}")
+
+    def _colmap_env(self) -> Optional[dict]:
+        """Return env dict with COLMAP lib path prepended to PATH (Windows)."""
+        if not self.config.colmap_lib_path:
+            return None
+        import os
+        env = os.environ.copy()
+        env["PATH"] = self.config.colmap_lib_path + os.pathsep + env.get("PATH", "")
+        return env
+
     def _run_subprocess(
-        self, cmd: list, parser: object, parse_method: str = "parse"
+        self, cmd: list, parser: object, parse_method: str = "parse",
+        extra_env: Optional[dict] = None,
     ) -> int:
         creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         last_lines: deque[str] = deque(maxlen=20)
+
+        env = None
+        if extra_env:
+            import os
+            env = os.environ.copy()
+            env.update(extra_env)
 
         process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             creationflags=creationflags,
+            env=env,
         )
         last_progress = 0.0
         try:
@@ -76,6 +101,9 @@ class PipelineRunner:
                     prog = max(last_progress, min(result.progress, 1.0))
                     last_progress = prog
                     self._emit("", prog, result.detail)
+                if self.is_cancelled():
+                    process.kill()
+                    raise PipelineError("Cancelled")
         except Exception as e:
             process.kill()
             raise PipelineError(f"Subprocess error: {e}") from e
@@ -154,6 +182,7 @@ class PipelineRunner:
         if video:
             self.input_type = "video"
             self.run_ffmpeg(video)
+            self._filter_blurry_frames()
             return
 
         images = self._find_images()
@@ -164,9 +193,67 @@ class PipelineRunner:
                 dst = self.frames_dir / f"frame_{i:04d}{img.suffix}"
                 if not dst.exists():
                     shutil.copy2(img, dst)
+            self._filter_blurry_frames()
             return
 
         raise PipelineError("No video or image files found in uploaded data")
+
+    def _filter_blurry_frames(self) -> None:
+        """Remove blurry frames using Laplacian variance."""
+        if not getattr(self.config, 'blur_filter', True):
+            return
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            return
+
+        frames = sorted(self.frames_dir.glob("frame_*.jpg"))
+        if len(frames) < 10:
+            return
+
+        scores = []
+        for f in frames:
+            img = cv2.imread(str(f), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                scores.append(0.0)
+                continue
+            # Downscale for speed
+            h, w = img.shape
+            if max(h, w) > 640:
+                scale = 640 / max(h, w)
+                img = cv2.resize(img, (int(w * scale), int(h * scale)))
+            score = cv2.Laplacian(img, cv2.CV_64F).var()
+            scores.append(score)
+
+        if not scores:
+            return
+
+        # Sort by blur score, remove the worst N%
+        remove_pct = getattr(self.config, 'blur_remove_pct', 10)
+        num_remove = int(len(frames) * remove_pct / 100)
+        # Keep at least 15 frames
+        num_remove = min(num_remove, max(0, len(frames) - 15))
+
+        indexed = sorted(enumerate(scores), key=lambda x: x[1])  # worst first
+        to_remove = {frames[i].name for i, _ in indexed[:num_remove]}
+
+        removed = 0
+        kept = []
+        for f in frames:
+            if f.name in to_remove:
+                f.unlink()
+                removed += 1
+            else:
+                kept.append(f)
+
+        if removed > 0:
+            # Renumber remaining frames
+            for i, f in enumerate(kept):
+                new_name = self.frames_dir / f"frame_{i:04d}.jpg"
+                if f != new_name:
+                    f.rename(new_name)
+            self._emit("extracting_frames", 1.0, {"filtered": f"removed {removed} blurry frames, {len(kept)} kept"})
 
     # ── Stage 2: COLMAP SfM ───────────────────────────────────────
 
@@ -183,13 +270,14 @@ class PipelineRunner:
                 self.config.colmap_path, "feature_extractor",
                 "--database_path", str(db_path),
                 "--image_path", str(self.frames_dir),
-                "--ImageReader.camera_model", "OPENCV",
-                "--ImageReader.single_camera", "0",
+                "--ImageReader.camera_model", "PINHOLE",
+                "--ImageReader.single_camera", "1",
                 "--SiftExtraction.use_gpu", "1",
                 "--SiftExtraction.gpu_index", str(self.config.gpu_index),
                 "--SiftExtraction.max_num_features", "8192",
             ],
             ColmapFeatureParser(),
+            extra_env=self._colmap_env(),
         )
         self._emit("feature_extraction", 1.0)
 
@@ -198,8 +286,8 @@ class PipelineRunner:
         if self.input_type == "video":
             matcher = "sequential_matcher"
             match_args = [
-                "--SequentialMatching.overlap", "10",
-                "--SequentialMatching.loop_detection", "1",
+                "--SequentialMatching.overlap", "20",
+                "--SequentialMatching.loop_detection", "0",
             ]
         else:
             matcher = "exhaustive_matcher"
@@ -214,6 +302,7 @@ class PipelineRunner:
                 *match_args,
             ],
             ColmapMatchParser(),
+            extra_env=self._colmap_env(),
         )
         self._emit("matching", 1.0)
 
@@ -224,10 +313,11 @@ class PipelineRunner:
                 self.config.colmap_path, "mapper",
                 "--database_path", str(db_path),
                 "--image_path", str(self.frames_dir),
-                "--output_path", str(self.colmap_dir),
+                "--output_path", str(self.colmap_dir / "sparse"),
                 "--Mapper.ba_global_function_tolerance", "0.00001",
             ],
             ColmapMapperParser(),
+            extra_env=self._colmap_env(),
         )
 
         # Verify sparse reconstruction succeeded
@@ -251,6 +341,7 @@ class PipelineRunner:
                 "--output_type", "COLMAP",
             ],
             ColmapUndistortParser(),
+            extra_env=self._colmap_env(),
         )
         self._emit("undistorting", 1.0)
 
@@ -272,9 +363,12 @@ class PipelineRunner:
             "default",
             "--data_dir", str(data_dir),
             "--result_dir", str(self.output_dir),
+            "--data_factor", "1",
             "--max_steps", str(self.config.gsplat_max_steps),
+            "--save_ply",
+            "--disable-viewer",
         ]
-        self._run_subprocess(cmd, GsplatParser())
+        self._run_subprocess(cmd, GsplatParser(), extra_env=self._get_gsplat_env())
 
         # Find the output .ply file
         ply_path = self._find_output_ply()
@@ -330,6 +424,29 @@ class PipelineRunner:
             "Set ONEKEYGS_GSPLAT_SCRIPT or install gsplat from source."
         )
 
+    @staticmethod
+    def _get_gsplat_env() -> dict:
+        """Environment extras for gsplat subprocess (MSVC + UTF-8)."""
+        import os
+        env = {}
+        # Add MSVC compiler to PATH so gsplat can JIT-compile CUDA extensions
+        msvc_bin = (
+            Path(r"d:\Program Files\Microsoft Visual Studio\2022\Community"
+                 r"\VC\Tools\MSVC")
+        )
+        if msvc_bin.exists():
+            versions = sorted(msvc_bin.iterdir(), reverse=True)
+            if versions:
+                cl_dir = versions[0] / "bin" / "Hostx64" / "x64"
+                if cl_dir.exists():
+                    env["PATH"] = str(cl_dir) + os.pathsep + os.environ.get("PATH", "")
+        # Force UTF-8 to avoid cp1252/UnicodeDecodeError on Chinese Windows
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        # Set CUDA arch for the GPU (RTX 4060 = sm_8.9)
+        env["TORCH_CUDA_ARCH_LIST"] = "8.9"
+        return env
+
     def _find_output_ply(self) -> Optional[Path]:
         """Find the .ply output from gsplat training."""
         # Check common output locations
@@ -345,6 +462,109 @@ class PipelineRunner:
         ply_files = list(self.output_dir.rglob("*.ply"))
         return ply_files[0] if ply_files else None
 
+    # ── Stage 3.5: Outlier removal ─────────────────────────────────
+
+    def remove_outliers(self) -> None:
+        """Remove statistical outlier points from the PLY file."""
+        ply_path = self._find_output_ply()
+        if not ply_path:
+            self._log("No PLY file found for outlier removal, skipping")
+            return
+
+        self._emit("Removing outlier points...", None, "filtering outliers")
+        self._log(f"Outlier removal on {ply_path}")
+
+        import struct
+        import numpy as np
+        from scipy.spatial import KDTree
+
+        # Read PLY
+        with open(ply_path, "rb") as f:
+            header_bytes = b""
+            while True:
+                b = f.read(1)
+                header_bytes += b
+                if header_bytes.endswith(b"end_header\n"):
+                    break
+            header = header_bytes.decode("ascii", errors="replace")
+            data = f.read()
+
+        # Parse header
+        vertex_count = 0
+        props = []
+        fmt = ""
+        for line in header.split("\n"):
+            parts = line.strip().split()
+            if not parts:
+                continue
+            if parts[0] == "element" and parts[1] == "vertex":
+                vertex_count = int(parts[2])
+            elif parts[0] == "format":
+                fmt = parts[1]
+            elif parts[0] == "property" and parts[1] == "float":
+                props.append(parts[2])
+
+        if vertex_count == 0 or "x" not in props:
+            self._log("Invalid PLY header, skipping outlier removal")
+            return
+
+        is_binary = "binary" in fmt
+        n_props = len(props)
+        xi, yi, zi = props.index("x"), props.index("y"), props.index("z")
+
+        if is_binary:
+            bytes_per_vert = n_props * 4
+            all_data = np.frombuffer(data, dtype=np.float32).reshape(vertex_count, n_props)
+            positions = all_data[:, [xi, yi, zi]]
+        else:
+            lines = data.decode("ascii").strip().split("\n")
+            all_data = np.array([[float(v) for v in line.split()] for line in lines[:vertex_count]])
+            positions = all_data[:, [xi, yi, zi]]
+
+        # Statistical outlier removal
+        k = min(20, len(positions) - 1)
+        if k < 2:
+            self._log("Too few points for outlier removal")
+            return
+
+        tree = KDTree(positions)
+        dists, _ = tree.query(positions, k=k + 1)  # +1 because self is included
+        mean_dists = dists[:, 1:].mean(axis=1)  # exclude self-distance (0)
+
+        global_mean = mean_dists.mean()
+        global_std = mean_dists.std()
+        threshold = global_mean + self.config.outlier_sigma * global_std
+
+        mask = mean_dists < threshold
+        removed = (~mask).sum()
+        kept = mask.sum()
+
+        if removed == 0:
+            self._log("No outliers detected")
+            return
+
+        self._log(f"Outlier removal: keeping {kept}/{vertex_count} points (removed {removed})")
+
+        # Write filtered PLY
+        kept_data = all_data[mask]
+        new_header = header.replace(
+            f"element vertex {vertex_count}",
+            f"element vertex {kept}"
+        )
+
+        with open(ply_path, "wb") as f:
+            f.write(new_header.encode("ascii"))
+            if is_binary:
+                f.write(kept_data.tobytes())
+            else:
+                for row in kept_data:
+                    f.write((" ".join(f"{v:.6f}" for v in row) + "\n").encode())
+
+        self._emit("Outlier removal done", None, f"removed {removed} points")
+
+        # Write marker so we don't re-run on resume
+        (self.output_dir / ".outliers_removed").write_text(f"removed {removed} points\n")
+
     # ── Stage 4: splat-transform compression ─────────────────────
 
     def run_splat_transform(self) -> None:
@@ -358,7 +578,7 @@ class PipelineRunner:
 
         # splat-transform: splat-transform input.ply output.sog
         self._run_subprocess(
-            [self.config.splat_transform_path, str(ply_path), str(sog_path)],
+            [self.config.splat_transform_path, "-w", str(ply_path), str(sog_path)],
             SplatTransformParser(),
         )
 
@@ -401,10 +621,7 @@ class PipelineRunner:
         if self.config.cleanup_intermediate:
             if self.frames_dir.exists():
                 shutil.rmtree(self.frames_dir, ignore_errors=True)
-            # Keep colmap/sparse for potential reuse, remove dense
-            dense = self.colmap_dir / "dense"
-            if dense.exists():
-                shutil.rmtree(dense, ignore_errors=True)
+            # Keep colmap/dense for resume support (checkpoints depend on it)
 
     # ── Main entry ────────────────────────────────────────────────
 
@@ -413,12 +630,133 @@ class PipelineRunner:
             self._mock_execute()
             return
 
-        self.prepare_frames()
-        self.run_colmap()
-        self.run_gsplat()
-        self.run_splat_transform()
+        if self.input_type == "ply":
+            self.run_splat_transform_from_ply()
+        elif self.input_type == "colmap":
+            self.run_gsplat_from_colmap()
+        else:
+            # video or images: full pipeline with resume support
+            if not self._has_frames():
+                self.prepare_frames()
+            else:
+                self._log("Skipping prepare_frames (frames already exist)")
+            if self.is_cancelled(): raise PipelineError("Cancelled")
+
+            if not self._has_colmap():
+                self.run_colmap()
+            else:
+                self._log("Skipping COLMAP (dense output already exists)")
+                self._emit("mapping", 1.0)
+            if self.is_cancelled(): raise PipelineError("Cancelled")
+
+            if not self._has_ply():
+                self.run_gsplat()
+            else:
+                self._log("Skipping gsplat (PLY already exists)")
+                self._emit("training", 1.0)
+
+            if self.config.outlier_removal and not self._outlier_marker_exists():
+                self.remove_outliers()
+
+            if not self._has_sog():
+                self.run_splat_transform()
+            else:
+                self._log("Skipping splat-transform (SOG already exists)")
+                self._emit("compressing", 1.0)
+
         self.generate_thumbnail()  # Must be BEFORE cleanup
         self.cleanup()
+
+    # ── Checkpoint detection ──────────────────────────────────────
+
+    def _has_frames(self) -> bool:
+        return self.frames_dir.is_dir() and any(self.frames_dir.glob("frame_*.jpg"))
+
+    def _has_colmap(self) -> bool:
+        return (self.colmap_dir / "dense" / "images").is_dir()
+
+    def _has_ply(self) -> bool:
+        return self._find_output_ply() is not None
+
+    def _has_sog(self) -> bool:
+        return (self.output_dir / "scene.sog").exists()
+
+    def _outlier_marker_exists(self) -> bool:
+        return (self.output_dir / ".outliers_removed").exists()
+
+    def run_splat_transform_from_ply(self) -> None:
+        """Skip COLMAP+gsplat, just convert PLY to SOG."""
+        if self._has_sog():
+            self._log("Skipping PLY→SOG (SOG already exists)")
+            self._emit("compressing", 1.0)
+            return
+
+        # Find the uploaded .ply file in raw/
+        ply_files = list(self.raw_dir.rglob("*.ply"))
+        if not ply_files:
+            raise PipelineError("No .ply file found in uploaded data")
+        ply_path = ply_files[0]
+
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        # Copy to output for splat-transform (skip if already copied, e.g. on resume)
+        output_ply = self.output_dir / "point_cloud.ply"
+        if not output_ply.exists():
+            shutil.copy2(ply_path, output_ply)
+
+        if self.config.outlier_removal and not self._outlier_marker_exists():
+            self.remove_outliers()
+        self.run_splat_transform()
+
+    def run_gsplat_from_colmap(self) -> None:
+        """Skip FFmpeg+COLMAP extraction, start from gsplat with existing COLMAP data."""
+        if self._has_sog():
+            self._log("Skipping COLMAP→SOG (SOG already exists)")
+            self._emit("compressing", 1.0)
+            return
+
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+        if not self._has_ply():
+            # Detect where the COLMAP sparse data is
+            data_dir = self._resolve_uploaded_colmap_dir()
+            gsplat_script = self._find_gsplat_script()
+            cmd = [
+                sys.executable,
+                str(gsplat_script),
+                "default",
+                "--data_dir", str(data_dir),
+                "--result_dir", str(self.output_dir),
+                "--data_factor", "1",
+                "--max_steps", str(self.config.gsplat_max_steps),
+                "--save_ply",
+                "--disable-viewer",
+            ]
+            self._run_subprocess(cmd, GsplatParser())
+
+            ply_path = self._find_output_ply()
+            if not ply_path:
+                raise PipelineError("gsplat completed but no .ply output found")
+        else:
+            self._log("Skipping gsplat (PLY already exists)")
+            self._emit("training", 1.0)
+
+        if self.config.outlier_removal and not self._outlier_marker_exists():
+            self.remove_outliers()
+        self.run_splat_transform()
+
+    def _resolve_uploaded_colmap_dir(self) -> Path:
+        """Find the COLMAP data directory in uploaded content."""
+        raw = self.raw_dir
+        # Check sparse/0/ pattern
+        if (raw / "sparse" / "0" / "cameras.bin").exists():
+            return raw
+        # Check if bin files are directly in raw/ or raw/sparse/
+        if (raw / "cameras.bin").exists():
+            return raw
+        # Search recursively
+        for candidate in raw.rglob("cameras.bin"):
+            return candidate.parent.parent
+        raise PipelineError("No COLMAP data found in uploaded folder")
 
     def _mock_execute(self) -> None:
         stages = [
@@ -442,10 +780,45 @@ class PipelineRunner:
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
         # Create a minimal mock .sog (ZIP with meta.json)
-        import io
+        # Include valid SOG structure so PlayCanvas can load it
+        import struct
         sog_path = self.output_dir / "scene.sog"
         with zipfile.ZipFile(sog_path, "w") as zf:
-            zf.writestr("meta.json", '{"version":2,"name":"mock","elements":[]}')
+            meta = {
+                "version": 2,
+                "name": "mock",
+                "elements": [{
+                    "name": "splat",
+                    "count": 1,
+                    "properties": {
+                        "x": {"type": "float", "scale": 1.0},
+                        "y": {"type": "float", "scale": 1.0},
+                        "z": {"type": "float", "scale": 1.0},
+                        "opacity": {"type": "float", "scale": 1.0},
+                        "scale_0": {"type": "float", "scale": 1.0},
+                        "scale_1": {"type": "float", "scale": 1.0},
+                        "scale_2": {"type": "float", "scale": 1.0},
+                        "rot_0": {"type": "float", "scale": 1.0},
+                        "rot_1": {"type": "float", "scale": 1.0},
+                        "rot_2": {"type": "float", "scale": 1.0},
+                        "rot_3": {"type": "float", "scale": 1.0},
+                        "f_dc_0": {"type": "float", "scale": 1.0},
+                        "f_dc_1": {"type": "float", "scale": 1.0},
+                        "f_dc_2": {"type": "float", "scale": 1.0},
+                    },
+                    "filename": "splat.data",
+                }],
+            }
+            zf.writestr("meta.json", json.dumps(meta))
+            # Minimal binary data: 1 splat with 14 float properties = 56 bytes
+            data = struct.pack("<14f",
+                0.0, 0.0, 0.0,       # x, y, z
+                1.0,                   # opacity
+                0.1, 0.1, 0.1,        # scale_0, scale_1, scale_2
+                1.0, 0.0, 0.0, 0.0,  # rot_0..rot_3 (quaternion w=1)
+                0.5, 0.5, 0.5,        # f_dc_0..f_dc_2 (gray color)
+            )
+            zf.writestr("splat.data", data)
         with zipfile.ZipFile(sog_path, "r") as zf:
             zf.extractall(self.output_dir / "scene")
         (self.output_dir / "thumbnail.jpg").write_bytes(

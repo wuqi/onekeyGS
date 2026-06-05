@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html><body>
+<h1>Fetch Test</h1>
+<pre id="out">Init</pre>
+<button onclick="doFetch()">Fetch meta.json</button>
+<button onclick="doFetch2()">Fetch /api/gallery</button>
+<script>
+document.getElementById('out').textContent = 'JS loaded at ' + new Date().toISOString();
+console.log('JS loaded');
+
+function doFetch() {
+  var out = document.getElementById('out');
+  out.textContent = 'Fetching meta.json...';
+  console.log('Fetching meta.json');
+  fetch('http://localhost:8000/api/gallery/manual_test/sog/meta.json')
+    .then(function(r) { out.textContent = 'Status: ' + r.status; return r.text(); })
+    .then(function(t) { out.textContent += '\nLen: ' + t.length + '\n' + t.substring(0, 100); })
+    .catch(function(e) { out.textContent = 'Error: ' + e; console.error(e); });
+}
+
+function doFetch2() {
+  var out = document.getElementById('out');
+  out.textContent = 'Fetching /api/gallery...';
+  console.log('Fetching /api/gallery');
+  fetch('http://localhost:8000/api/gallery')
+    .then(function(r) { out.textContent = 'Status: ' + r.status; return r.text(); })
+    .then(function(t) { out.textContent += '\nLen: ' + t.length + '\n' + t.substring(0, 100); })
+    .catch(function(e) { out.textContent = 'Error: ' + e; console.error(e); });
+}
+</script>
+</body></html>

@@ -17,6 +17,10 @@ config = get_settings()
 worker: PipelineWorker | None = None
 
 
+def get_worker() -> PipelineWorker | None:
+    return worker
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global worker
@@ -46,11 +50,69 @@ app.include_router(upload.router, prefix="/api")
 app.include_router(tasks.router, prefix="/api")
 app.include_router(gallery.router, prefix="/api")
 
+
+@app.get("/api/settings")
+async def api_get_settings():
+    c = get_settings()
+    return {
+        "frame_fps": c.frame_fps,
+        "gpu_index": c.gpu_index,
+        "gsplat_max_steps": c.gsplat_max_steps,
+        "blur_filter": c.blur_filter,
+        "blur_remove_pct": c.blur_remove_pct,
+        "outlier_removal": c.outlier_removal,
+        "outlier_sigma": c.outlier_sigma,
+    }
+
+
+@app.put("/api/settings")
+async def api_put_settings(body: dict):
+    env_path = Path(__file__).parent.parent / ".env"
+    lines = []
+    if env_path.exists():
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    # Update or add settings
+    mapping = {
+        "frame_fps": "ONEKEYGS_FRAME_FPS",
+        "gpu_index": "ONEKEYGS_GPU_INDEX",
+        "gsplat_max_steps": "ONEKEYGS_GSPLAT_MAX_STEPS",
+        "blur_filter": "ONEKEYGS_BLUR_FILTER",
+        "blur_remove_pct": "ONEKEYGS_BLUR_REMOVE_PCT",
+        "outlier_removal": "ONEKEYGS_OUTLIER_REMOVAL",
+        "outlier_sigma": "ONEKEYGS_OUTLIER_SIGMA",
+    }
+    updated_keys = set()
+    new_lines = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("#") or "=" not in stripped:
+            new_lines.append(line)
+            continue
+        key = stripped.split("=", 1)[0].strip()
+        found = False
+        for js_key, env_key in mapping.items():
+            if key == env_key and js_key in body:
+                new_lines.append(f"{env_key}={body[js_key]}")
+                updated_keys.add(js_key)
+                found = True
+                break
+        if not found:
+            new_lines.append(line)
+    for js_key, env_key in mapping.items():
+        if js_key in body and js_key not in updated_keys:
+            new_lines.append(f"{env_key}={body[js_key]}")
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    return {"ok": True}
+
 static_dir = Path(__file__).parent.parent / "static"
 templates_dir = Path(__file__).parent.parent / "templates"
 
 if static_dir.exists():
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+
+viewer_dir = Path(__file__).parent.parent / "node_modules" / "@playcanvas" / "supersplat-viewer" / "public"
+if viewer_dir.exists():
+    app.mount("/viewer", StaticFiles(directory=str(viewer_dir)), name="viewer")
 
 
 @app.get("/")

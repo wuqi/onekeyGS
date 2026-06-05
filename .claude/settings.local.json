@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(rm *)",
+      "Bash(python -m app.main)",
+      "Bash(curl -s http://127.0.0.1:8000/)",
+      "Bash(ffmpeg -version)",
+      "Bash(colmap)",
+      "Bash(splat-transform --help)",
+      "Bash(python *)",
+      "Bash(nvidia-smi)",
+      "Bash(winget install *)",
+      "WebSearch",
+      "Bash(gh api *)",
+      "Bash(curl -s https://api.github.com/repos/colmap/colmap/releases/latest)"
+    ]
+  }
+}

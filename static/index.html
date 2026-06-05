@@ -13,6 +13,7 @@
     <a href="#upload" class="nav-link active" data-view="upload">上传</a>
     <a href="#tasks" class="nav-link" data-view="tasks">任务</a>
     <a href="#gallery" class="nav-link" data-view="gallery">相册</a>
+    <a href="#settings" class="nav-link" data-view="settings">设置</a>
   </div>
 </nav>
 
@@ -27,18 +28,18 @@
           <line x1="12" y1="3" x2="12" y2="15"/>
         </svg>
       </div>
-      <p>拖拽视频或图片文件夹到这里</p>
-      <p class="drop-hint">支持 mp4 / mov / avi / mkv 视频 或 包含图片的文件夹</p>
-      <input type="file" id="file-input" accept="video/*,.mp4,.mov,.avi,.mkv" style="display:none">
+      <p>拖拽视频、图片文件夹、SOG/PLY 模型到这里</p>
+      <p class="drop-hint">支持 mp4/mov/avi/mkv 视频、图片文件夹、.sog 模型、.ply 点云、COLMAP 文件夹</p>
+      <input type="file" id="file-input" accept="video/*,.mp4,.mov,.avi,.mkv,.sog,.ply" style="display:none">
       <input type="file" id="folder-input" webkitdirectory style="display:none">
       <div class="drop-buttons">
         <button onclick="document.getElementById('file-input').click()">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;margin-right:6px"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
-          选择视频
+          选择文件
         </button>
         <button onclick="document.getElementById('folder-input').click()">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;margin-right:6px"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-          选择图片文件夹
+          选择文件夹
         </button>
       </div>
     </div>
@@ -75,6 +76,50 @@
         </div>
         <p>暂无已完成项目</p>
       </div>
+    </div>
+  </section>
+
+  <!-- Settings View -->
+  <section id="view-settings" class="view">
+    <div class="settings-card">
+      <h2 style="margin-bottom:20px;font-size:18px">参数设置</h2>
+      <div class="setting-row">
+        <label>抽帧 FPS</label>
+        <div><input type="number" id="cfg-fps" min="1" max="10" step="1" value="2">
+        <span class="setting-hint">每秒抽取帧数，越高帧数越多</span></div>
+      </div>
+      <div class="setting-row">
+        <label>GPU 索引</label>
+        <div><input type="number" id="cfg-gpu" min="0" max="7" step="1" value="0">
+        <span class="setting-hint">使用的 GPU 编号</span></div>
+      </div>
+      <div class="setting-row">
+        <label>3DGS 训练步数</label>
+        <div><input type="number" id="cfg-steps" min="1000" max="30000" step="1000" value="7000">
+        <span class="setting-hint">步数越多质量越高但越慢</span></div>
+      </div>
+      <div class="setting-row">
+        <label>模糊帧过滤</label>
+        <div><label class="toggle"><input type="checkbox" id="cfg-blur" checked><span class="toggle-slider"></span></label>
+        <span class="setting-hint">自动删除模糊帧</span></div>
+      </div>
+      <div class="setting-row">
+        <label>模糊帧移除比例</label>
+        <div><input type="range" id="cfg-blur-pct" min="0" max="50" step="5" value="10">
+        <span class="setting-hint" id="cfg-blur-pct-label">10%</span></div>
+      </div>
+      <div class="setting-row">
+        <label>离群点移除</label>
+        <div><label class="toggle"><input type="checkbox" id="cfg-outlier" checked><span class="toggle-slider"></span></label>
+        <span class="setting-hint">自动去除背景噪点</span></div>
+      </div>
+      <div class="setting-row">
+        <label>离群点阈值 (σ)</label>
+        <div><input type="number" id="cfg-outlier-sigma" min="0.5" max="5" step="0.5" value="2">
+        <span class="setting-hint">越小移除越多，建议 1.5~3</span></div>
+      </div>
+      <button class="btn-save" onclick="saveSettings()">保存设置</button>
+      <span id="settings-msg" style="margin-left:12px;font-size:13px;color:var(--success);display:none">已保存，重启服务后生效</span>
     </div>
   </section>
 </main>

@@ -88,14 +88,18 @@ function updateProgressBar(pct, status) {
 
 async function uploadFile(file) {
   const ext = file.name.split(".").pop().toLowerCase();
-  const isVideo = ["mp4", "mov", "avi", "mkv"].includes(ext);
-  if (!isVideo) {
-    alert("请上传视频文件 (mp4/mov/avi/mkv) 或图片文件夹");
+  const isVideo = ["mp4", "mov", "avi", "mkv", "webm"].includes(ext);
+  const isSog = ext === "sog";
+  const isPly = ext === "ply";
+
+  if (!isVideo && !isSog && !isPly) {
+    alert("请上传视频 (.mp4/.mov/.avi/.mkv)、SOG 模型 (.sog)、PLY 点云 (.ply) 或图片文件夹");
     return;
   }
 
+  const typeLabel = isSog ? "SOG 模型" : isPly ? "PLY 点云" : "视频";
   showProgress(file.name);
-  updateProgressBar(0, "初始化上传...");
+  updateProgressBar(0, `上传${typeLabel}中...`);
 
   const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
   const initRes = await fetch("/api/upload/init", {
@@ -107,7 +111,8 @@ async function uploadFile(file) {
       total_chunks: totalChunks,
     }),
   });
-  const { task_id } = await initRes.json();
+  const initData = await initRes.json();
+  const task_id = initData.task_id;
 
   for (let i = 0; i < totalChunks; i++) {
     const chunk = file.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
@@ -119,13 +124,22 @@ async function uploadFile(file) {
   }
 
   updateProgressBar(0.95, "处理中...");
-  await fetch(`/api/upload/${task_id}/complete`, { method: "POST" });
-  updateProgressBar(1, "上传完成！正在排队...");
+  const completeRes = await fetch(`/api/upload/${task_id}/complete`, { method: "POST" });
+  const completeData = await completeRes.json();
 
-  setTimeout(() => {
-    hideProgress();
-    location.hash = "tasks";
-  }, 1200);
+  if (completeData.status === "completed") {
+    updateProgressBar(1, "导入完成！");
+    setTimeout(() => {
+      hideProgress();
+      location.hash = "gallery";
+    }, 1200);
+  } else {
+    updateProgressBar(1, "上传完成！正在排队...");
+    setTimeout(() => {
+      hideProgress();
+      location.hash = "tasks";
+    }, 1200);
+  }
 }
 
 async function uploadFolder(files) {
